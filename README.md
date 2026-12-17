@@ -166,6 +166,49 @@ is discarded. Startup failures are still reported to the caller over a
 dedicated pipe, but for ongoing logs use systemd (or run `start` in the
 foreground).
 
+### Keeping secrets out of swap
+
+At startup the daemon calls `mlockall()` to keep the database key and decrypted
+secrets from being paged out to swap. That needs a large enough
+`RLIMIT_MEMLOCK`; without it the daemon logs a notice and carries on
+unprotected:
+
+```
+notice: could not lock memory (secrets may reach swap): cannot allocate memory
+```
+
+If the machine has no swap there is nothing to page to and the notice is
+harmless. Otherwise, raise the limit.
+
+The shipped unit sets `LimitMEMLOCK=infinity`, but in a **user** service that is
+silently clamped: raising a hard limit needs `CAP_SYS_RESOURCE`, which an
+unprivileged user manager does not have. Putting a file capability on the binary
+(`setcap cap_ipc_lock=ep cipherstore`) does not help either — the unit's
+sandboxing (`SystemCallFilter=`, `MemoryDenyWriteExecute=`, …) forces
+`NoNewPrivileges=yes`, and the kernel discards file capabilities across
+`execve()` whenever that is set, so the cap is stored on the file but never
+takes effect.
+
+Instead raise the limit on the user manager itself, where the privileged system
+instance sets it at boot. Add a drop-in:
+
+```ini
+# /etc/systemd/user.conf.d/memlock.conf
+[Manager]
+DefaultLimitMEMLOCK=infinity
+```
+
+then re-exec the system manager and restart the service:
+
+```sh
+sudo systemctl daemon-reexec
+systemctl --user restart cipherstore
+```
+
+With a high enough limit `mlockall()` succeeds needing no capability at all, so
+the unit's hardening stays fully intact. An encrypted swap device, or no swap,
+protects the on-disk footprint just as well.
+
 ## Sharing a daemon with other users
 
 By default only the user who started the daemon can use it. Five global
@@ -314,8 +357,10 @@ practical points for a user are:
 - **The passphrase strength is the security of the database.** SQLCipher uses
   PBKDF2-HMAC-SHA512 with 256,000 iterations over a random per-database salt,
   which is strong, but it cannot rescue a weak passphrase.
-- **Secrets may reach swap.** `mlockall` usually fails for an unprivileged
-  process; use an encrypted swap device or no swap if this matters to you.
+- **Secrets may reach swap.** `mlockall` fails for an unprivileged process
+  unless `RLIMIT_MEMLOCK` is raised; see
+  [Keeping secrets out of swap](#keeping-secrets-out-of-swap), or use an
+  encrypted swap device or no swap if this matters to you.
 - **No duress or tamper detection.** An attacker with write access to the
   database can destroy or roll it back; they cannot read it.
 - **No key rotation command.** Re-keying means `list`ing, `get`ting each secret,
